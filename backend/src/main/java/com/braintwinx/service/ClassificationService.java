@@ -36,9 +36,12 @@ import java.util.Map;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.event.TransactionalEventListener;
 
 /**
  * Orchestrates brain tumor classification inference.
@@ -68,6 +71,7 @@ public class ClassificationService {
     private final AnalysisJobMapper analysisJobMapper;
     private final PredictionMapper predictionMapper;
     private final ObjectMapper objectMapper;
+    private final ApplicationEventPublisher applicationEvents;
 
     public ClassificationService(ScanRepository scanRepository,
                                  AnalysisJobRepository analysisJobRepository,
@@ -79,7 +83,8 @@ public class ClassificationService {
                                  AuditService auditService,
                                  AnalysisJobMapper analysisJobMapper,
                                  PredictionMapper predictionMapper,
-                                 ObjectMapper objectMapper) {
+                                 ObjectMapper objectMapper,
+                                 ApplicationEventPublisher applicationEvents) {
         this.scanRepository = scanRepository;
         this.analysisJobRepository = analysisJobRepository;
         this.predictionRepository = predictionRepository;
@@ -91,7 +96,12 @@ public class ClassificationService {
         this.analysisJobMapper = analysisJobMapper;
         this.predictionMapper = predictionMapper;
         this.objectMapper = objectMapper;
+        this.applicationEvents = applicationEvents;
     }
+
+    public record AnalysisSubmission(AnalysisJobResponse job, boolean created) {}
+
+    record AnalysisQueued(Long jobId) {}
 
     /**
      * Triggers asynchronous classification analysis for a scan.
@@ -100,10 +110,10 @@ public class ClassificationService {
      * @param idempotencyKey client-supplied key to prevent duplicated runs
      * @param principal authenticated user
      * @param httpRequest HTTP servlet request
-     * @return {@link AnalysisJobResponse} public job representation
+     * @return public job representation and whether the request created it
      */
     @Transactional
-    public AnalysisJobResponse triggerAnalysis(String scanPublicId,
+    public AnalysisSubmission triggerAnalysis(String scanPublicId,
                                               String idempotencyKey,
                                               JwtService.AuthenticatedPrincipal principal,
                                               HttpServletRequest httpRequest) {
@@ -126,7 +136,7 @@ public class ClassificationService {
         if (existingJob.isPresent()) {
             log.info("Idempotency hit: returning existing analysis job {} for scan {}",
                     existingJob.get().getPublicId(), scanPublicId);
-            return analysisJobMapper.toResponse(existingJob.get());
+            return new AnalysisSubmission(analysisJobMapper.toResponse(existingJob.get()), false);
         }
 
         // Advance scan to QUEUED per state machine rules
@@ -139,16 +149,15 @@ public class ClassificationService {
                 RESOURCE_TYPE, scan.getPublicId(), true,
                 Map.of("jobId", savedJob.getPublicId(), "idempotencyKey", effectiveKey), httpRequest);
 
-        // Execute asynchronous inference
-        executeJobAsync(savedJob.getId());
+        applicationEvents.publishEvent(new AnalysisQueued(savedJob.getId()));
 
-        return analysisJobMapper.toResponse(savedJob);
+        return new AnalysisSubmission(analysisJobMapper.toResponse(savedJob), true);
     }
 
     /**
      * Performs synchronous classification for a scan (used by direct API or synchronous testing).
      */
-    @Transactional
+    @Transactional(noRollbackFor = RecordedInferenceFailure.class)
     public PredictionResponse classifyScanDirect(String scanPublicId,
                                                 JwtService.AuthenticatedPrincipal principal,
                                                 HttpServletRequest httpRequest) {
@@ -177,11 +186,13 @@ public class ClassificationService {
     }
 
     @Async
-    public void executeJobAsync(Long jobId) {
+    @TransactionalEventListener
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void executeJobAsync(AnalysisQueued event) {
         try {
-            runInferencePipeline(jobId);
+            runInferencePipeline(event.jobId());
         } catch (Exception e) {
-            log.error("Asynchronous analysis job execution failed for job id {}", jobId, e);
+            log.error("Asynchronous analysis job execution failed for job id {}", event.jobId(), e);
         }
     }
 
@@ -279,10 +290,19 @@ public class ClassificationService {
                     AuditAction.ANALYSIS_FAILED, RESOURCE_TYPE, scan.getPublicId(), false,
                     Map.of("errorCode", errorCode, "jobId", job.getPublicId()), null);
 
+            if (e instanceof ApiException apiFailure) {
+                throw new RecordedInferenceFailure(apiFailure);
+            }
             if (e instanceof RuntimeException re) {
                 throw re;
             }
             throw new ApiException(ApiErrorCode.AI_SERVICE_UNAVAILABLE, "Inference pipeline failed", e);
+        }
+    }
+
+    private static final class RecordedInferenceFailure extends ApiException {
+        private RecordedInferenceFailure(ApiException cause) {
+            super(cause.getErrorCode(), cause.getMessage(), cause);
         }
     }
 

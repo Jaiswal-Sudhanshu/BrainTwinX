@@ -168,14 +168,14 @@ class SegmentationIT extends AbstractIntegrationTest {
             mockMvc.perform(post("/api/v1/scans/" + scanId + "/segment")
                             .header("Authorization", "Bearer " + doctorAToken))
                     .andExpect(status().isServiceUnavailable())
-                    .andExpect(jsonPath("$.errorCode").value("AI_SERVICE_UNAVAILABLE"));
+                    .andExpect(jsonPath("$.code").value("AI_SERVICE_UNAVAILABLE"));
 
-            // Check that scan has status FAILED
+            // Readiness is checked before segmentation changes the scan state.
             mockMvc.perform(get("/api/v1/scans/" + scanId + "/status")
                             .header("Authorization", "Bearer " + doctorAToken))
                     .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.scanStatus").value("FAILED"))
-                    .andExpect(jsonPath("$.failureCode").value("AI_SERVICE_UNAVAILABLE"));
+                    .andExpect(jsonPath("$.scanStatus").value("UPLOADED"))
+                    .andExpect(jsonPath("$.failureCode").doesNotExist());
 
             // Assert NO segmentation exists
             mockMvc.perform(get("/api/v1/scans/" + scanId + "/segmentation")
