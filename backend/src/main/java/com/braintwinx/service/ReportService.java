@@ -123,13 +123,18 @@ public class ReportService {
         Patient patient = scan.getPatient();
         assertCaseloadAccess(caller, patient);
 
-        // Retrieve latest analytical results
-        Optional<Prediction> predOpt = predictionRepository.findFirstByScanOrderByCreatedAtDesc(scan);
-        Optional<SegmentationResult> segOpt = segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(scan);
-        Optional<GrowthPrediction> growthOpt = growthPredictionRepository.findFirstByPatientOrderByCreatedAtDesc(patient);
+        Optional<Prediction> predOpt = predictionRepository.findFirstByScanOrderByCreatedAtDesc(scan)
+                .filter(prediction -> !prediction.isSynthetic());
+        Optional<SegmentationResult> segOpt = segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(scan)
+                .filter(segmentation -> !segmentation.isSynthetic());
+        Optional<GrowthPrediction> growthOpt = growthPredictionRepository.findFirstByPatientOrderByCreatedAtDesc(patient)
+                .filter(GrowthPrediction::isEligibleForClinicalReporting);
 
-        // Generate verified explanation
-        ExplanationResponse expResponse = explanationService.generateExplanation(scanPublicId, principal, httpRequest);
+        // Without classification evidence, render the available structured findings only.
+        ExplanationResponse expResponse = predOpt.isEmpty()
+                ? new ExplanationResponse(scanPublicId, patient.getPatientCode(), ExplanationStatus.UNAVAILABLE,
+                        null, null, null, null, Instant.now())
+                : explanationService.generateExplanation(scan, caller, predOpt, segOpt, growthOpt, httpRequest);
 
         // Assemble Data Model for PDF rendering
         String reportUuid = UUID.randomUUID().toString();
@@ -241,6 +246,15 @@ public class ReportService {
         Report report = reportRepository.findWithContextByPublicId(reportPublicId)
                 .orElseThrow(() -> ResourceNotFoundException.report(reportPublicId));
         assertCaseloadAccess(caller, report.getPatient());
+
+        // Older reports can contain fabricated classification or ineligible evidence.
+        if ((report.getPrediction() == null && report.getExplanationStatus() == ExplanationStatus.INCLUDED)
+                || Optional.ofNullable(report.getPrediction()).map(Prediction::isSynthetic).orElse(false)
+                || Optional.ofNullable(report.getSegmentationResult()).map(SegmentationResult::isSynthetic).orElse(false)
+                || Optional.ofNullable(report.getGrowthPrediction())
+                        .map(growth -> !growth.isEligibleForClinicalReporting()).orElse(false)) {
+            throw ResourceNotFoundException.report(reportPublicId);
+        }
 
         byte[] pdfBytes;
         try (InputStream stream = storageService.load(report.getStorageKey())) {

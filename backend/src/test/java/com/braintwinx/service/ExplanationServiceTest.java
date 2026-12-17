@@ -185,6 +185,20 @@ class ExplanationServiceTest {
     }
 
     @Test
+    void missingPredictionDoesNotProduceAClassOrConfidence() {
+        when(userRepository.findByPublicId(principalA.publicId())).thenReturn(Optional.of(doctorA));
+        when(scanRepository.findWithPatientByPublicId(scanA.getPublicId())).thenReturn(Optional.of(scanA));
+        when(predictionRepository.findFirstByScanOrderByCreatedAtDesc(scanA)).thenReturn(Optional.empty());
+
+        ExplanationResponse response = explanationService.generateExplanation(scanA.getPublicId(), principalA, httpRequest);
+
+        assertThat(response.status()).isEqualTo(ExplanationStatus.INCLUDED);
+        assertThat(response.explanationText())
+                .contains("AI classification is unavailable")
+                .doesNotContain("NO_TUMOR", "%", "confidence", "evaluated the scan");
+    }
+
+    @Test
     @DisplayName("Rejects out-of-scope caseload access with 404 (IDOR defense)")
     void rejectsOutOfScopeAccess() {
         when(userRepository.findByPublicId(principalB.publicId())).thenReturn(Optional.of(doctorB));

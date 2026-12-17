@@ -130,7 +130,8 @@ public class GrowthPredictionService {
 
         for (Scan scan : chronologicalScans) {
             Optional<SegmentationResult> segOpt = segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(scan);
-            if (segOpt.isPresent() && segOpt.get().isTumorDetected() && segOpt.get().getTumorAreaPx() != null) {
+            if (segOpt.isPresent() && !segOpt.get().isSynthetic()
+                    && segOpt.get().isTumorDetected() && segOpt.get().getTumorAreaPx() != null) {
                 observations.add(new ValidObservation(scan, segOpt.get()));
             }
         }
@@ -155,6 +156,7 @@ public class GrowthPredictionService {
             GrowthPrediction insufficient = GrowthPrediction.insufficientHistory(
                     patient, triggeringScan, null, count, spanDays
             );
+            insufficient.markInputsScreenedForSynthetic();
             insufficient = growthPredictionRepository.save(insufficient);
 
             auditService.record(
@@ -198,6 +200,7 @@ public class GrowthPredictionService {
         } catch (ApiException e) {
             log.warn("AI service failure during longitudinal forecasting for patient {}: {}", patientCode, e.getMessage());
             GrowthPrediction failed = GrowthPrediction.failed(patient, triggeringScan, null, count, spanDays);
+            failed.markInputsScreenedForSynthetic();
             growthPredictionRepository.save(failed);
             throw e;
         }
@@ -237,6 +240,7 @@ public class GrowthPredictionService {
                 aiResp.isSynthetic()
         );
 
+        completed.markInputsScreenedForSynthetic();
         completed = growthPredictionRepository.save(completed);
 
         auditService.record(

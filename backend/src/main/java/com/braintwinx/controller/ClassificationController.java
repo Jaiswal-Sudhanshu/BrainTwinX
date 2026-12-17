@@ -51,15 +51,11 @@ public class ClassificationController {
             JwtService.AuthenticatedPrincipal principal,
             HttpServletRequest httpRequest) {
 
-        AnalysisJobResponse response = classificationService.triggerAnalysis(
+        var submission = classificationService.triggerAnalysis(
                 scanPublicId, idempotencyKey, principal, httpRequest);
 
-        // If job was created fresh (progress == 0 and status == QUEUED), 202 Accepted; else 200 OK
-        HttpStatus status = (response.progressPercent() == 0 && response.startedAt() == null)
-                ? HttpStatus.ACCEPTED
-                : HttpStatus.OK;
-
-        return ResponseEntity.status(status).body(response);
+        HttpStatus status = submission.created() ? HttpStatus.ACCEPTED : HttpStatus.OK;
+        return ResponseEntity.status(status).body(submission.job());
     }
 
     /**

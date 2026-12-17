@@ -15,6 +15,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.braintwinx.AbstractIntegrationTest;
 import com.braintwinx.client.AiClassificationResponse;
 import com.braintwinx.client.AiServiceClient;
+import com.braintwinx.entity.AnalysisJob;
+import com.braintwinx.entity.JobStatus;
 import com.braintwinx.entity.Role;
 import com.braintwinx.entity.User;
 import com.braintwinx.exception.ApiErrorCode;
@@ -161,6 +163,8 @@ class ClassificationIT extends AbstractIntegrationTest {
             String patientCode = createPatient(doctorAToken);
             String scanId = uploadScan(doctorAToken, patientCode);
             String idempKey = "test-idemp-" + UUID.randomUUID();
+            doThrow(new ApiException(ApiErrorCode.AI_SERVICE_UNAVAILABLE, "Weights missing"))
+                    .when(aiServiceClient).ensureReady();
 
             // First call -> 202 Accepted
             MvcResult firstResult = mockMvc.perform(post("/api/v1/scans/" + scanId + "/analyze")
@@ -183,6 +187,15 @@ class ClassificationIT extends AbstractIntegrationTest {
                     repeatResult.getResponse().getContentAsString(StandardCharsets.UTF_8), "$.publicId");
 
             assertThat(repeatJobId).isEqualTo(firstJobId);
+
+            AnalysisJob job = analysisJobRepository.findByPublicId(firstJobId).orElseThrow();
+            long deadline = System.nanoTime() + java.time.Duration.ofSeconds(10).toNanos();
+            while (job.getStatus() != JobStatus.FAILED && System.nanoTime() < deadline) {
+                Thread.sleep(25);
+                job = analysisJobRepository.findByPublicId(firstJobId).orElseThrow();
+            }
+            assertThat(job.getStatus()).isEqualTo(JobStatus.FAILED);
+            assertThat(job.getErrorCode()).isEqualTo("AI_SERVICE_UNAVAILABLE");
         }
     }
 
@@ -202,7 +215,7 @@ class ClassificationIT extends AbstractIntegrationTest {
             mockMvc.perform(post("/api/v1/scans/" + scanId + "/classify")
                             .header("Authorization", "Bearer " + doctorAToken))
                     .andExpect(status().isServiceUnavailable())
-                    .andExpect(jsonPath("$.errorCode").value("AI_SERVICE_UNAVAILABLE"));
+                    .andExpect(jsonPath("$.code").value("AI_SERVICE_UNAVAILABLE"));
 
             // Check that scan has status FAILED
             mockMvc.perform(get("/api/v1/scans/" + scanId + "/status")

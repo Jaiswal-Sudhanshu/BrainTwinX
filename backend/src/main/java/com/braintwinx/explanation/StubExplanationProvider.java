@@ -22,17 +22,22 @@ public class StubExplanationProvider implements ExplanationProvider {
 
     @Override
     public ExplanationResult generateExplanation(ExplanationPayload payload) {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder("AI Decision Support Summary: ");
 
         // 1. Classification finding
-        double confPercent = payload.confidence() != null ? payload.confidence() * 100.0 : 0.0;
-        sb.append(String.format(
-                Locale.ROOT,
-                "AI Decision Support Summary: Automated classification model (%s) evaluated the scan and indicated a profile consistent with %s with %.1f%% model confidence. ",
-                payload.classifierModel() != null ? payload.classifierModel() : "Standard Classifier",
-                payload.tumorType(),
-                confPercent
-        ));
+        if (payload.tumorType() == null) {
+            sb.append("AI classification is unavailable. ");
+        } else {
+            sb.append("Automated classification");
+            if (payload.classifierModel() != null) {
+                sb.append(" (").append(payload.classifierModel()).append(")");
+            }
+            sb.append(" indicated a profile consistent with ").append(payload.tumorType());
+            if (payload.confidence() != null) {
+                sb.append(String.format(Locale.ROOT, " with %.1f%% model confidence", payload.confidence() * 100.0));
+            }
+            sb.append(". ");
+        }
 
         // 2. Segmentation finding
         if (payload.tumorAreaPx() != null && payload.tumorAreaPx() > 0) {
@@ -42,14 +47,12 @@ public class StubExplanationProvider implements ExplanationProvider {
                     payload.segmenterModel() != null ? payload.segmenterModel() : "Standard Segmenter",
                     payload.tumorAreaPx()
             ));
-        } else if ("NO_TUMOR".equalsIgnoreCase(payload.tumorType())) {
-            sb.append("No abnormal hyperintense lesion boundary was segmented. ");
         }
 
         // 3. Longitudinal finding
         if (payload.trendDirection() != null) {
             if ("INSUFFICIENT_HISTORY".equalsIgnoreCase(payload.trendDirection())) {
-                sb.append("Longitudinal progression modeling deferred: baseline single scan, insufficient history for trajectory modeling. ");
+                sb.append("Longitudinal progression modeling deferred due to insufficient history. ");
             } else {
                 sb.append(String.format(
                         Locale.ROOT,

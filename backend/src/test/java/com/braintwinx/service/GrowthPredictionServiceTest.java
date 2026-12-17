@@ -183,6 +183,29 @@ class GrowthPredictionServiceTest {
     class PreconditionTests {
 
         @Test
+        void syntheticSegmentationsDoNotCountTowardForecastHistory() throws Exception {
+            Scan first = createScan(101L, LocalDate.of(2026, 1, 1));
+            Scan second = createScan(102L, LocalDate.of(2026, 4, 1));
+            SegmentationResult synthetic = SegmentationResult.detected(
+                    second, null, "masks/stub.png", 2000L, 224, 224, null, "1.0.0", Instant.now(), true);
+            when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
+            when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
+            when(scanRepository.findByPatientOrderByScanDateAsc(patientA)).thenReturn(List.of(first, second));
+            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(first))
+                    .thenReturn(Optional.of(createSegmentation(201L, first, 1000L)));
+            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(second))
+                    .thenReturn(Optional.of(synthetic));
+            when(growthPredictionRepository.save(any(GrowthPrediction.class))).thenAnswer(i -> i.getArgument(0));
+
+            GrowthPredictionResponse response = growthPredictionService.analyzeGrowth(
+                    patientA.getPatientCode(), principalA, httpRequest);
+
+            assertThat(response.status()).isEqualTo(GrowthAnalysisStatus.INSUFFICIENT_HISTORY);
+            assertThat(response.observationCount()).isEqualTo(1);
+            verify(aiServiceClient, never()).forecastGrowth(any());
+        }
+
+        @Test
         @DisplayName("0 observations yields INSUFFICIENT_HISTORY with zero AI calls")
         void zeroObservationsYieldsInsufficientHistory() {
             when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));

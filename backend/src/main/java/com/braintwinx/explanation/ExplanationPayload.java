@@ -28,8 +28,11 @@ public record ExplanationPayload(
         if (patientCode == null || patientCode.isBlank()) {
             throw new IllegalArgumentException("patientCode must not be null or blank");
         }
-        if (tumorType == null || tumorType.isBlank()) {
-            throw new IllegalArgumentException("tumorType must not be null or blank");
+        if (tumorType != null && tumorType.isBlank()) {
+            throw new IllegalArgumentException("tumorType must not be blank");
+        }
+        if (tumorType == null && confidence != null) {
+            throw new IllegalArgumentException("confidence requires a tumorType");
         }
         if (confidence != null && (confidence < 0.0 || confidence > 1.0)) {
             throw new IllegalArgumentException("confidence must be between 0.0 and 1.0");

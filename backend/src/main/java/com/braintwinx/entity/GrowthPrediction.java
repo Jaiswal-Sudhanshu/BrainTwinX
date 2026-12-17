@@ -82,6 +82,9 @@ public class GrowthPrediction extends BaseEntity {
     @Column(name = "is_synthetic", nullable = false)
     private boolean synthetic;
 
+    @Column(name = "inputs_screened_for_synthetic", nullable = false)
+    private boolean inputsScreenedForSynthetic;
+
     protected GrowthPrediction() {
         // Required by JPA.
     }
@@ -226,6 +229,14 @@ public class GrowthPrediction extends BaseEntity {
 
     public boolean isSynthetic() {
         return synthetic;
+    }
+
+    public void markInputsScreenedForSynthetic() {
+        inputsScreenedForSynthetic = true;
+    }
+
+    public boolean isEligibleForClinicalReporting() {
+        return inputsScreenedForSynthetic && !synthetic;
     }
 
     /** @return {@code true} if a trend estimate is actually available to present */

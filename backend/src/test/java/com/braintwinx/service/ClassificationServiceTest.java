@@ -57,6 +57,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.mock.web.MockHttpServletRequest;
 
 @ExtendWith(MockitoExtension.class)
@@ -86,6 +87,9 @@ class ClassificationServiceTest {
 
     @Mock
     private AuditService auditService;
+
+    @Mock
+    private ApplicationEventPublisher applicationEvents;
 
     private AnalysisJobMapper analysisJobMapper;
     private PredictionMapper predictionMapper;
@@ -119,7 +123,8 @@ class ClassificationServiceTest {
                 auditService,
                 analysisJobMapper,
                 predictionMapper,
-                objectMapper
+                objectMapper,
+                applicationEvents
         );
 
         doctorA = new User("dr_smith", "dr_smith@hospital.org", "hash", "Dr Smith", Role.DOCTOR);
@@ -186,9 +191,11 @@ class ClassificationServiceTest {
             when(analysisJobRepository.findByScanAndIdempotencyKey(scanA, "idemp-key-1"))
                     .thenReturn(Optional.of(existingJob));
 
-            AnalysisJobResponse response = classificationService.triggerAnalysis(
+            var submission = classificationService.triggerAnalysis(
                     scanA.getPublicId(), "idemp-key-1", principalA, httpRequest);
 
+            assertThat(submission.created()).isFalse();
+            AnalysisJobResponse response = submission.job();
             assertThat(response.idempotencyKey()).isEqualTo("idemp-key-1");
             assertThat(response.scanPublicId()).isEqualTo(scanA.getPublicId());
             verify(analysisJobRepository, never()).save(any());
@@ -208,12 +215,13 @@ class ClassificationServiceTest {
                 return j;
             });
 
-            AnalysisJobResponse response = classificationService.triggerAnalysis(
+            var submission = classificationService.triggerAnalysis(
                     scanA.getPublicId(), "new-key", principalA, httpRequest);
 
-            assertThat(response).isNotNull();
-            assertThat(response.status()).isEqualTo(JobStatus.QUEUED);
+            assertThat(submission.created()).isTrue();
+            assertThat(submission.job().status()).isEqualTo(JobStatus.QUEUED);
             assertThat(scanA.getStatus()).isEqualTo(ScanStatus.QUEUED);
+            verify(applicationEvents).publishEvent(new ClassificationService.AnalysisQueued(500L));
 
             verify(auditService).record(eq(doctorA), eq("dr_smith"), eq(AuditAction.ANALYSIS_STARTED),
                     eq("Scan"), eq(scanA.getPublicId()), eq(true), any(), eq(httpRequest));

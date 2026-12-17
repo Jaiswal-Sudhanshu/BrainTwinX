@@ -110,20 +110,37 @@ public class ExplanationService {
         Patient patient = scan.getPatient();
         assertCaseloadAccess(caller, patient);
 
-        // Assemble latest analytical results
-        Optional<Prediction> predOpt = predictionRepository.findFirstByScanOrderByCreatedAtDesc(scan);
-        Optional<SegmentationResult> segOpt = segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(scan);
-        Optional<GrowthPrediction> growthOpt = growthPredictionRepository.findFirstByPatientOrderByCreatedAtDesc(patient);
+        return generateExplanation(
+                scan,
+                caller,
+                predictionRepository.findFirstByScanOrderByCreatedAtDesc(scan).filter(p -> !p.isSynthetic()),
+                segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(scan).filter(s -> !s.isSynthetic()),
+                growthPredictionRepository.findFirstByPatientOrderByCreatedAtDesc(patient)
+                        .filter(GrowthPrediction::isEligibleForClinicalReporting),
+                httpRequest
+        );
+    }
 
-        String tumorType = predOpt.map(Prediction::getPredictedClass).orElse("NO_TUMOR");
-        Double confidence = predOpt.map(p -> p.getConfidence() != null ? p.getConfidence().doubleValue() : null).orElse(0.95);
+    // The report passes the same authorized evidence used for its structured findings.
+    ExplanationResponse generateExplanation(
+            Scan scan,
+            User caller,
+            Optional<Prediction> predOpt,
+            Optional<SegmentationResult> segOpt,
+            Optional<GrowthPrediction> growthOpt,
+            HttpServletRequest httpRequest
+    ) {
+        String scanPublicId = scan.getPublicId();
+        Patient patient = scan.getPatient();
+        String tumorType = predOpt.map(Prediction::getPredictedClass).orElse(null);
+        Double confidence = predOpt.map(p -> p.getConfidence().doubleValue()).orElse(null);
         Long tumorAreaPx = segOpt.filter(SegmentationResult::isTumorDetected).map(SegmentationResult::getTumorAreaPx).orElse(null);
 
-        String trendDirection = growthOpt.map(g -> g.getTrendDirection() != null ? g.getTrendDirection().name() : g.getStatus().name()).orElse("INSUFFICIENT_HISTORY");
-        Integer observationCount = growthOpt.map(GrowthPrediction::getObservationCount).orElse(1);
+        String trendDirection = growthOpt.map(g -> g.getTrendDirection() != null ? g.getTrendDirection().name() : g.getStatus().name()).orElse(null);
+        Integer observationCount = growthOpt.map(GrowthPrediction::getObservationCount).orElse(null);
         Integer spanDays = growthOpt.map(GrowthPrediction::getSpanDays).orElse(null);
 
-        String classifierModel = predOpt.map(p -> p.getModelVersion() != null ? p.getModelVersion().getModelVersion() : "BrainTumorCNN v1.0.0").orElse("BrainTumorCNN v1.0.0");
+        String classifierModel = predOpt.map(Prediction::getModelVersion).map(v -> v.getModelVersion()).orElse(null);
         String segmenterModel = segOpt.map(s -> s.getModelVersion() != null ? s.getModelVersion().getModelVersion() : "BrainTumorUNet v1.0.0").orElse("BrainTumorUNet v1.0.0");
         String forecasterModel = growthOpt.map(g -> g.getModelVersion() != null ? g.getModelVersion().getModelVersion() : "TumorGrowthLSTM v1.0.0").orElse("TumorGrowthLSTM v1.0.0");
 

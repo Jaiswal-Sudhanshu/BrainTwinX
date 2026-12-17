@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.braintwinx.audit.AuditService;
@@ -14,6 +15,7 @@ import com.braintwinx.dto.ExplanationResponse;
 import com.braintwinx.dto.ReportResponse;
 import com.braintwinx.entity.AuditAction;
 import com.braintwinx.entity.ExplanationStatus;
+import com.braintwinx.entity.GrowthPrediction;
 import com.braintwinx.entity.ModelType;
 import com.braintwinx.entity.ModelVersion;
 import com.braintwinx.entity.Patient;
@@ -24,6 +26,7 @@ import com.braintwinx.entity.Role;
 import com.braintwinx.entity.Scan;
 import com.braintwinx.entity.ScanType;
 import com.braintwinx.entity.SegmentationResult;
+import com.braintwinx.entity.TrendDirection;
 import com.braintwinx.entity.User;
 import com.braintwinx.exception.ApiException;
 import com.braintwinx.exception.ResourceNotFoundException;
@@ -38,6 +41,7 @@ import com.braintwinx.repository.UserRepository;
 import com.braintwinx.security.JwtService;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.security.MessageDigest;
@@ -45,10 +49,15 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.HexFormat;
 import java.util.Optional;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -159,7 +168,9 @@ class ReportServiceTest {
                 "Model findings consistent with GLIOMA. Radiologist review required.",
                 "STUB", "Deterministic-v1", null, Instant.now()
         );
-        when(explanationService.generateExplanation(eq(scanA.getPublicId()), eq(principalA), any())).thenReturn(exp);
+        when(explanationService.generateExplanation(
+                scanA, doctorA, Optional.of(prediction), Optional.of(seg), Optional.empty(), httpRequest
+        )).thenReturn(exp);
 
         when(storageService.store(any(), anyString())).thenReturn("reports/test.pdf");
         when(reportRepository.save(any(Report.class))).thenAnswer(inv -> inv.getArgument(0));
@@ -185,6 +196,107 @@ class ReportServiceTest {
                 any(),
                 eq(httpRequest)
         );
+    }
+
+    @Test
+    void missingPredictionDoesNotRenderAClassOrConfidence() throws Exception {
+        when(userRepository.findByPublicId(principalA.publicId())).thenReturn(Optional.of(doctorA));
+        when(scanRepository.findWithPatientByPublicId(scanA.getPublicId())).thenReturn(Optional.of(scanA));
+        when(predictionRepository.findFirstByScanOrderByCreatedAtDesc(scanA)).thenReturn(Optional.empty());
+        when(reportRepository.save(any(Report.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        ReportResponse response = reportService.generateReport(scanA.getPublicId(), principalA, httpRequest);
+
+        assertThat(response.explanationStatus()).isEqualTo(ExplanationStatus.UNAVAILABLE);
+        assertThat(storedPdfText())
+                .contains("Not available", "AI Tumour Classification Findings")
+                .doesNotContain("NO_TUMOR", "95.0%", "Model Confidence Score", "Predicted Class");
+        verifyNoInteractions(explanationService);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void excludesSyntheticEvidenceFromPdfExplanationAndStoredLinks(boolean syntheticPrediction) throws Exception {
+        when(userRepository.findByPublicId(principalA.publicId())).thenReturn(Optional.of(doctorA));
+        when(scanRepository.findWithPatientByPublicId(scanA.getPublicId())).thenReturn(Optional.of(scanA));
+        Prediction prediction = new Prediction(scanA, null, "GLIOMA", new BigDecimal("0.98"),
+                "{\"GLIOMA\": 0.98}", null, "1.0.0", Instant.now(), syntheticPrediction);
+        SegmentationResult segmentation = SegmentationResult.detected(
+                scanA, null, "masks/stub.png", 4321L, 224, 224, null, "1.0.0", Instant.now(), true);
+        ModelVersion model = new ModelVersion("SyntheticForecaster", ModelType.FORECASTER, "1", "PyTorch", "1.0.0");
+        GrowthPrediction growth = GrowthPrediction.completed(patientA, scanA, null, 3, 60,
+                TrendDirection.INCREASING, "[]", model, "1.0.0", Instant.now(), true);
+        growth.markInputsScreenedForSynthetic();
+        when(predictionRepository.findFirstByScanOrderByCreatedAtDesc(scanA)).thenReturn(Optional.of(prediction));
+        when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(scanA)).thenReturn(Optional.of(segmentation));
+        when(growthPredictionRepository.findFirstByPatientOrderByCreatedAtDesc(patientA)).thenReturn(Optional.of(growth));
+        when(reportRepository.save(any(Report.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        if (!syntheticPrediction) {
+            when(explanationService.generateExplanation(scanA, doctorA, Optional.of(prediction),
+                    Optional.empty(), Optional.empty(), httpRequest))
+                    .thenReturn(new ExplanationResponse(scanA.getPublicId(), patientA.getPatientCode(),
+                            ExplanationStatus.INCLUDED, "Radiologist review required.", "STUB", "v1", null, Instant.now()));
+        }
+
+        reportService.generateReport(scanA.getPublicId(), principalA, httpRequest);
+
+        String pdfText = storedPdfText();
+        assertThat(pdfText).doesNotContain("4321", "SyntheticForecaster", "INCREASING");
+        if (syntheticPrediction) {
+            assertThat(pdfText).doesNotContain("GLIOMA", "98.00%", "Model Confidence Score");
+            verifyNoInteractions(explanationService);
+        } else {
+            assertThat(pdfText).contains("GLIOMA", "98.00%");
+            verify(explanationService).generateExplanation(scanA, doctorA, Optional.of(prediction),
+                    Optional.empty(), Optional.empty(), httpRequest);
+        }
+        ArgumentCaptor<Report> saved = ArgumentCaptor.forClass(Report.class);
+        verify(reportRepository).save(saved.capture());
+        assertThat(saved.getValue().getPrediction()).isEqualTo(syntheticPrediction ? null : prediction);
+        assertThat(saved.getValue().getSegmentationResult()).isNull();
+        assertThat(saved.getValue().getGrowthPrediction()).isNull();
+    }
+
+    @Test
+    void downloadRejectsPreviouslyGeneratedReportWithSyntheticEvidence() {
+        Report report = new Report(scanA, patientA, "reports/old.pdf", "sha256", 10L, doctorA);
+        Prediction synthetic = new Prediction(scanA, null, "NO_TUMOR", new BigDecimal("0.5"),
+                "{\"NO_TUMOR\": 0.5}", null, "1.0.0", Instant.now(), true);
+        report.linkResults(synthetic, null, null);
+        when(userRepository.findByPublicId(principalA.publicId())).thenReturn(Optional.of(doctorA));
+        when(reportRepository.findWithContextByPublicId(report.getPublicId())).thenReturn(Optional.of(report));
+
+        assertThatThrownBy(() -> reportService.downloadReport(report.getPublicId(), principalA, httpRequest))
+                .isInstanceOf(ResourceNotFoundException.class);
+        verifyNoInteractions(storageService);
+    }
+
+    @Test
+    void downloadRejectsLegacyForecastWithUnverifiedInputs() {
+        Report report = new Report(scanA, patientA, "reports/old.pdf", "sha256", 10L, doctorA);
+        ModelVersion model = new ModelVersion("Forecaster", ModelType.FORECASTER, "1", "PyTorch", "1.0.0");
+        GrowthPrediction legacyGrowth = GrowthPrediction.completed(patientA, scanA, null, 3, 60,
+                TrendDirection.INCREASING, "[]", model, "1.0.0", Instant.now(), false);
+        report.linkResults(null, null, legacyGrowth);
+        when(userRepository.findByPublicId(principalA.publicId())).thenReturn(Optional.of(doctorA));
+        when(reportRepository.findWithContextByPublicId(report.getPublicId())).thenReturn(Optional.of(report));
+
+        assertThatThrownBy(() -> reportService.downloadReport(report.getPublicId(), principalA, httpRequest))
+                .isInstanceOf(ResourceNotFoundException.class);
+        verifyNoInteractions(storageService);
+    }
+
+    @Test
+    void downloadRejectsPreviouslyGeneratedExplanationWithoutPrediction() {
+        Report report = new Report(scanA, patientA, "reports/old.pdf", "sha256", 10L, doctorA);
+        report.includeExplanation("NO_TUMOR with 95% confidence", "STUB", "v1");
+        when(userRepository.findByPublicId(principalA.publicId())).thenReturn(Optional.of(doctorA));
+        when(reportRepository.findWithContextByPublicId(report.getPublicId())).thenReturn(Optional.of(report));
+
+        assertThatThrownBy(() -> reportService.downloadReport(report.getPublicId(), principalA, httpRequest))
+                .isInstanceOf(ResourceNotFoundException.class);
+        verifyNoInteractions(storageService);
     }
 
     @Test
@@ -244,6 +356,14 @@ class ReportServiceTest {
         assertThatThrownBy(() -> reportService.downloadReport(report.getPublicId(), principalA, httpRequest))
                 .isInstanceOf(ApiException.class)
                 .hasMessageContaining("integrity check failed");
+    }
+
+    private String storedPdfText() throws Exception {
+        ArgumentCaptor<InputStream> pdf = ArgumentCaptor.forClass(InputStream.class);
+        verify(storageService).store(pdf.capture(), anyString());
+        try (var document = Loader.loadPDF(pdf.getValue().readAllBytes())) {
+            return new PDFTextStripper().getText(document);
+        }
     }
 
     private static void setField(Object target, String fieldName, Object value) throws Exception {
