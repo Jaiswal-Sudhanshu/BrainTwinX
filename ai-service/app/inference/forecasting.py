@@ -8,6 +8,7 @@ Enforces medical-safety invariants (brief §13, §44, §46):
 
 from __future__ import annotations
 
+from datetime import date
 from typing import List
 from fastapi import HTTPException, status
 import torch
@@ -37,8 +38,20 @@ def run_growth_forecast(request: LongitudinalForecastRequest) -> LongitudinalFor
             ),
         )
 
-    # Sort observations chronologically by daysFromFirst
     sorted_obs = sorted(request.observations, key=lambda o: o.daysFromFirst)
+    try:
+        dates = [date.fromisoformat(obs.scanDate) for obs in sorted_obs]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid observation date") from exc
+    count = len(sorted_obs)
+    if (
+        len({obs.scanId for obs in sorted_obs}) != count
+        or len({obs.studyKey for obs in sorted_obs}) != count
+        or len(set(dates)) != count
+        or any(obs.daysFromFirst != (scan_date - dates[0]).days for obs, scan_date in zip(sorted_obs, dates))
+        or (dates[-1] - dates[0]).days < 30
+    ):
+        raise HTTPException(status_code=400, detail="Forecast requires distinct scans, studies and dates spanning at least 30 days")
 
     model = model_registry.get_model("forecaster")
     is_stub_allowed = getattr(settings, "ALLOW_STUB_INFERENCE", False)

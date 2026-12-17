@@ -42,9 +42,10 @@ class SegmentationResponse(BaseModel):
 
 class ObservationPoint(BaseModel):
     scanId: str
+    studyKey: str = Field(min_length=1)
     scanDate: str
     daysFromFirst: int
-    tumorAreaPx: int = Field(..., description="Tumor area in preprocessed image pixels")
+    tumorAreaPx: int = Field(gt=0, le=224 * 224, description="Tumor area in registered 224x224 image pixels")
 
 
 class ForecastPoint(BaseModel):
@@ -56,6 +57,8 @@ class ForecastPoint(BaseModel):
 
 class LongitudinalForecastRequest(BaseModel):
     patientCode: str
+    lesionKey: str = Field(min_length=1)
+    referenceGridKey: str = Field(min_length=1)
     observations: List[ObservationPoint]
     forecastHorizonsDays: List[int] = Field(default_factory=lambda: [30, 60, 90])
 

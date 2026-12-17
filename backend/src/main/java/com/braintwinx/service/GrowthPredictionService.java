@@ -5,16 +5,17 @@ import com.braintwinx.client.AiLongitudinalForecastRequest;
 import com.braintwinx.client.AiLongitudinalForecastResponse;
 import com.braintwinx.client.AiServiceClient;
 import com.braintwinx.dto.GrowthPredictionResponse;
+import com.braintwinx.dto.LongitudinalObservationRequest;
 import com.braintwinx.dto.PageResponse;
 import com.braintwinx.entity.AuditAction;
 import com.braintwinx.entity.GrowthPrediction;
+import com.braintwinx.entity.LongitudinalObservation;
 import com.braintwinx.entity.ModelStatus;
 import com.braintwinx.entity.ModelType;
 import com.braintwinx.entity.ModelVersion;
 import com.braintwinx.entity.Patient;
 import com.braintwinx.entity.Role;
 import com.braintwinx.entity.Scan;
-import com.braintwinx.entity.SegmentationResult;
 import com.braintwinx.entity.TrendDirection;
 import com.braintwinx.entity.User;
 import com.braintwinx.exception.ApiErrorCode;
@@ -22,9 +23,9 @@ import com.braintwinx.exception.ApiException;
 import com.braintwinx.exception.ResourceNotFoundException;
 import com.braintwinx.mapper.GrowthPredictionMapper;
 import com.braintwinx.repository.GrowthPredictionRepository;
+import com.braintwinx.repository.LongitudinalObservationRepository;
 import com.braintwinx.repository.ModelVersionRepository;
 import com.braintwinx.repository.PatientRepository;
-import com.braintwinx.repository.ScanRepository;
 import com.braintwinx.repository.SegmentationResultRepository;
 import com.braintwinx.repository.UserRepository;
 import com.braintwinx.security.JwtService;
@@ -35,10 +36,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Page;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -69,7 +70,7 @@ public class GrowthPredictionService {
 
     private final GrowthPredictionRepository growthPredictionRepository;
     private final PatientRepository patientRepository;
-    private final ScanRepository scanRepository;
+    private final LongitudinalObservationRepository observationRepository;
     private final SegmentationResultRepository segmentationResultRepository;
     private final ModelVersionRepository modelVersionRepository;
     private final UserRepository userRepository;
@@ -81,7 +82,7 @@ public class GrowthPredictionService {
     public GrowthPredictionService(
             GrowthPredictionRepository growthPredictionRepository,
             PatientRepository patientRepository,
-            ScanRepository scanRepository,
+            LongitudinalObservationRepository observationRepository,
             SegmentationResultRepository segmentationResultRepository,
             ModelVersionRepository modelVersionRepository,
             UserRepository userRepository,
@@ -92,7 +93,7 @@ public class GrowthPredictionService {
     ) {
         this.growthPredictionRepository = growthPredictionRepository;
         this.patientRepository = patientRepository;
-        this.scanRepository = scanRepository;
+        this.observationRepository = observationRepository;
         this.segmentationResultRepository = segmentationResultRepository;
         this.modelVersionRepository = modelVersionRepository;
         this.userRepository = userRepository;
@@ -100,6 +101,35 @@ public class GrowthPredictionService {
         this.auditService = auditService;
         this.growthPredictionMapper = growthPredictionMapper;
         this.objectMapper = objectMapper;
+    }
+
+    @Transactional
+    public void registerObservation(String patientCode, String lesionKey, LongitudinalObservationRequest request,
+                                    JwtService.AuthenticatedPrincipal principal) {
+        User reviewer = requireCaller(principal);
+        requireWriteAccess(reviewer);
+        Patient patient = patientRepository.findByPatientCode(patientCode)
+                .orElseThrow(() -> ResourceNotFoundException.patient(patientCode));
+        assertCaseloadAccess(reviewer, patient);
+
+        var segmentation = segmentationResultRepository.findByPublicId(request.segmentationPublicId())
+                .filter(result -> patient.getId().equals(result.getScan().getPatient().getId()))
+                .orElseThrow(() -> new ApiException(ApiErrorCode.RESOURCE_NOT_FOUND, "Segmentation observation not found"));
+        if (!request.sameLesionOnRegisteredPlane() || !LongitudinalObservation.supports(segmentation)) {
+            throw new ApiException(ApiErrorCode.INVALID_STATE_TRANSITION, "Observation requires a reviewed, supported mask");
+        }
+        var observation = new LongitudinalObservation(segmentation, reviewer, lesionKey,
+                request.referenceGridKey(), request.studyKey(), request.rowSpacingMm(), request.columnSpacingMm());
+        var existing = observationRepository.findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(
+                patient, lesionKey, request.referenceGridKey());
+        if (!existing.isEmpty() && !observation.isComparableTo(existing.getFirst())) {
+            throw new ApiException(ApiErrorCode.INVALID_STATE_TRANSITION, "Measurement differs from the registered series");
+        }
+        try {
+            observationRepository.saveAndFlush(observation);
+        } catch (DataIntegrityViolationException e) {
+            throw new ApiException(ApiErrorCode.DUPLICATE_RESOURCE, "This lesion already has a measurement for this scan, study, or date", e);
+        }
     }
 
     /**
@@ -113,6 +143,8 @@ public class GrowthPredictionService {
     @Transactional
     public GrowthPredictionResponse analyzeGrowth(
             String patientCode,
+            String lesionKey,
+            String referenceGridKey,
             JwtService.AuthenticatedPrincipal principal,
             HttpServletRequest httpRequest
     ) {
@@ -124,27 +156,25 @@ public class GrowthPredictionService {
 
         assertCaseloadAccess(caller, patient);
 
-        // Assemble chronological scan history with segmentation results
-        List<Scan> chronologicalScans = scanRepository.findByPatientOrderByScanDateAsc(patient);
-        List<ValidObservation> observations = new ArrayList<>();
-
-        for (Scan scan : chronologicalScans) {
-            Optional<SegmentationResult> segOpt = segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(scan);
-            if (segOpt.isPresent() && !segOpt.get().isSynthetic()
-                    && segOpt.get().isTumorDetected() && segOpt.get().getTumorAreaPx() != null) {
-                observations.add(new ValidObservation(scan, segOpt.get()));
-            }
+        if ((lesionKey == null) != (referenceGridKey == null)) {
+            throw new ApiException(ApiErrorCode.INVALID_STATE_TRANSITION, "Select both a lesion and a reference grid");
+        }
+        List<LongitudinalObservation> observations = lesionKey == null ? List.of()
+                : observationRepository.findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(
+                        patient, lesionKey, referenceGridKey);
+        if (!observations.isEmpty() && observations.stream().anyMatch(o -> !o.isComparableTo(observations.get(0)))) {
+            throw new ApiException(ApiErrorCode.INVALID_STATE_TRANSITION, "Registered measurements are incompatible");
         }
 
         int count = observations.size();
         Integer spanDays = null;
         if (count >= 2) {
-            LocalDate first = observations.get(0).scan().getScanDate();
-            LocalDate last = observations.get(count - 1).scan().getScanDate();
+            LocalDate first = observations.get(0).getScanDate();
+            LocalDate last = observations.get(count - 1).getScanDate();
             spanDays = (int) ChronoUnit.DAYS.between(first, last);
         }
 
-        Scan triggeringScan = observations.isEmpty() ? null : observations.get(count - 1).scan();
+        Scan triggeringScan = observations.isEmpty() ? null : observations.get(count - 1).getScan();
 
         // Evaluate sufficiency policy (ASSUMPTIONS.md A-5)
         boolean isSufficient = count >= DEFAULT_MIN_OBSERVATIONS && spanDays != null && spanDays >= DEFAULT_MIN_SPAN_DAYS;
@@ -156,7 +186,7 @@ public class GrowthPredictionService {
             GrowthPrediction insufficient = GrowthPrediction.insufficientHistory(
                     patient, triggeringScan, null, count, spanDays
             );
-            insufficient.markInputsScreenedForSynthetic();
+            recordInputs(insufficient, lesionKey, referenceGridKey, observations);
             insufficient = growthPredictionRepository.save(insufficient);
 
             auditService.record(
@@ -176,20 +206,23 @@ public class GrowthPredictionService {
         // History is sufficient: invoke AI LSTM forecaster
         aiServiceClient.ensureReady();
 
-        LocalDate baseDate = observations.get(0).scan().getScanDate();
+        LocalDate baseDate = observations.get(0).getScanDate();
         List<AiLongitudinalForecastRequest.ObservationPointDto> obsDtos = new ArrayList<>();
-        for (ValidObservation obs : observations) {
-            int days = (int) ChronoUnit.DAYS.between(baseDate, obs.scan().getScanDate());
+        for (LongitudinalObservation obs : observations) {
+            int days = (int) ChronoUnit.DAYS.between(baseDate, obs.getScanDate());
             obsDtos.add(new AiLongitudinalForecastRequest.ObservationPointDto(
-                    obs.scan().getPublicId(),
-                    obs.scan().getScanDate().toString(),
+                    obs.getScan().getPublicId(),
+                    obs.getStudyKey(),
+                    obs.getScanDate().toString(),
                     days,
-                    obs.segmentation().getTumorAreaPx()
+                    obs.getSegmentation().getTumorAreaPx()
             ));
         }
 
         AiLongitudinalForecastRequest forecastRequest = new AiLongitudinalForecastRequest(
                 patient.getPatientCode(),
+                lesionKey,
+                referenceGridKey,
                 obsDtos,
                 List.of(30, 60, 90)
         );
@@ -200,7 +233,7 @@ public class GrowthPredictionService {
         } catch (ApiException e) {
             log.warn("AI service failure during longitudinal forecasting for patient {}: {}", patientCode, e.getMessage());
             GrowthPrediction failed = GrowthPrediction.failed(patient, triggeringScan, null, count, spanDays);
-            failed.markInputsScreenedForSynthetic();
+            recordInputs(failed, lesionKey, referenceGridKey, observations);
             growthPredictionRepository.save(failed);
             throw e;
         }
@@ -240,7 +273,7 @@ public class GrowthPredictionService {
                 aiResp.isSynthetic()
         );
 
-        completed.markInputsScreenedForSynthetic();
+        recordInputs(completed, lesionKey, referenceGridKey, observations);
         completed = growthPredictionRepository.save(completed);
 
         auditService.record(
@@ -331,5 +364,12 @@ public class GrowthPredictionService {
                 && creator.getId().equals(caller.getId());
     }
 
-    private record ValidObservation(Scan scan, SegmentationResult segmentation) {}
+    private void recordInputs(GrowthPrediction prediction, String lesionKey, String referenceGridKey,
+                              List<LongitudinalObservation> observations) {
+        prediction.markInputsScreenedForSynthetic();
+        if (lesionKey != null) {
+            prediction.recordComparableInputs(lesionKey, referenceGridKey, objectMapper.writeValueAsString(
+                    observations.stream().map(observation -> observation.getSegmentation().getPublicId()).toList()));
+        }
+    }
 }

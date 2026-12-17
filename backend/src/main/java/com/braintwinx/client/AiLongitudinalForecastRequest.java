@@ -7,11 +7,14 @@ import java.util.List;
  */
 public record AiLongitudinalForecastRequest(
         String patientCode,
+        String lesionKey,
+        String referenceGridKey,
         List<ObservationPointDto> observations,
         List<Integer> forecastHorizonsDays
 ) {
     public record ObservationPointDto(
             String scanId,
+            String studyKey,
             String scanDate,
             int daysFromFirst,
             long tumorAreaPx

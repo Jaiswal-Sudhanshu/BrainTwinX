@@ -85,6 +85,15 @@ public class GrowthPrediction extends BaseEntity {
     @Column(name = "inputs_screened_for_synthetic", nullable = false)
     private boolean inputsScreenedForSynthetic;
 
+    @Column(length = 64)
+    private String lesionKey;
+
+    @Column(length = 64)
+    private String referenceGridKey;
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    private String inputSegmentationIds;
+
     protected GrowthPrediction() {
         // Required by JPA.
     }
@@ -236,7 +245,25 @@ public class GrowthPrediction extends BaseEntity {
     }
 
     public boolean isEligibleForClinicalReporting() {
-        return inputsScreenedForSynthetic && !synthetic;
+        return inputsScreenedForSynthetic && !synthetic && lesionKey != null;
+    }
+
+    public boolean describesScan(Scan scan) {
+        return triggeringScan != null && triggeringScan.getPublicId().equals(scan.getPublicId());
+    }
+
+    public void recordComparableInputs(String lesionKey, String referenceGridKey, String inputSegmentationIds) {
+        this.lesionKey = lesionKey;
+        this.referenceGridKey = referenceGridKey;
+        this.inputSegmentationIds = inputSegmentationIds;
+    }
+
+    public String getLesionKey() {
+        return lesionKey;
+    }
+
+    public String getReferenceGridKey() {
+        return referenceGridKey;
     }
 
     /** @return {@code true} if a trend estimate is actually available to present */
