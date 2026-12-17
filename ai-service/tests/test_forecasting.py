@@ -58,9 +58,11 @@ def test_forecaster_refuses_insufficient_observations():
     """Brief §13: Forecasting requires at least 3 historical observations."""
     req_2_obs = LongitudinalForecastRequest(
         patientCode="PAT-001",
+        lesionKey="lesion-a",
+        referenceGridKey="grid-a",
         observations=[
-            ObservationPoint(scanId="s1", scanDate="2026-01-01", daysFromFirst=0, tumorAreaPx=1000),
-            ObservationPoint(scanId="s2", scanDate="2026-02-01", daysFromFirst=31, tumorAreaPx=1100),
+            ObservationPoint(scanId="s1", studyKey="study-1", scanDate="2026-01-01", daysFromFirst=0, tumorAreaPx=1000),
+            ObservationPoint(scanId="s2", studyKey="study-2", scanDate="2026-02-01", daysFromFirst=31, tumorAreaPx=1100),
         ],
     )
 
@@ -78,10 +80,12 @@ def test_fails_closed_when_weights_missing_and_stub_off(monkeypatch):
 
     req = LongitudinalForecastRequest(
         patientCode="PAT-001",
+        lesionKey="lesion-a",
+        referenceGridKey="grid-a",
         observations=[
-            ObservationPoint(scanId="s1", scanDate="2026-01-01", daysFromFirst=0, tumorAreaPx=1000),
-            ObservationPoint(scanId="s2", scanDate="2026-02-01", daysFromFirst=31, tumorAreaPx=1100),
-            ObservationPoint(scanId="s3", scanDate="2026-03-01", daysFromFirst=59, tumorAreaPx=1200),
+            ObservationPoint(scanId="s1", studyKey="study-1", scanDate="2026-01-01", daysFromFirst=0, tumorAreaPx=1000),
+            ObservationPoint(scanId="s2", studyKey="study-2", scanDate="2026-02-01", daysFromFirst=31, tumorAreaPx=1100),
+            ObservationPoint(scanId="s3", studyKey="study-3", scanDate="2026-03-01", daysFromFirst=59, tumorAreaPx=1200),
         ],
     )
 
@@ -92,6 +96,27 @@ def test_fails_closed_when_weights_missing_and_stub_off(monkeypatch):
     assert "not ready or weights missing" in exc_info.value.detail
 
 
+@pytest.mark.parametrize("changed", [
+    {"scanId": "s1"},
+    {"studyKey": "study-1"},
+    {"scanDate": "2026-01-01", "daysFromFirst": 0},
+    {"daysFromFirst": 62},
+])
+def test_forecaster_rejects_repeated_or_inconsistent_timepoints(changed):
+    points = [
+        ObservationPoint(scanId="s1", studyKey="study-1", scanDate="2026-01-01", daysFromFirst=0, tumorAreaPx=1000),
+        ObservationPoint(scanId="s2", studyKey="study-2", scanDate="2026-02-01", daysFromFirst=31, tumorAreaPx=1100),
+        ObservationPoint(scanId="s3", studyKey="study-3", scanDate="2026-03-01", daysFromFirst=59, tumorAreaPx=1200),
+    ]
+    points[-1] = points[-1].model_copy(update=changed)
+    request = LongitudinalForecastRequest(
+        patientCode="PAT-001", lesionKey="lesion-a", referenceGridKey="grid-a", observations=points
+    )
+
+    with pytest.raises(HTTPException, match="distinct scans"):
+        run_growth_forecast(request)
+
+
 def test_stub_inference_when_enabled(monkeypatch):
     """Gated development stub tags output as synthetic and includes mandatory disclaimer."""
     monkeypatch.setattr(settings, "ALLOW_STUB_INFERENCE", True)
@@ -99,10 +124,12 @@ def test_stub_inference_when_enabled(monkeypatch):
 
     req = LongitudinalForecastRequest(
         patientCode="PAT-001",
+        lesionKey="lesion-a",
+        referenceGridKey="grid-a",
         observations=[
-            ObservationPoint(scanId="s1", scanDate="2026-01-01", daysFromFirst=0, tumorAreaPx=1000),
-            ObservationPoint(scanId="s2", scanDate="2026-02-01", daysFromFirst=31, tumorAreaPx=1100),
-            ObservationPoint(scanId="s3", scanDate="2026-03-01", daysFromFirst=59, tumorAreaPx=1200),
+            ObservationPoint(scanId="s1", studyKey="study-1", scanDate="2026-01-01", daysFromFirst=0, tumorAreaPx=1000),
+            ObservationPoint(scanId="s2", studyKey="study-2", scanDate="2026-02-01", daysFromFirst=31, tumorAreaPx=1100),
+            ObservationPoint(scanId="s3", studyKey="study-3", scanDate="2026-03-01", daysFromFirst=59, tumorAreaPx=1200),
         ],
     )
 
@@ -126,10 +153,12 @@ def test_real_model_inference_execution(monkeypatch):
 
     req = LongitudinalForecastRequest(
         patientCode="PAT-001",
+        lesionKey="lesion-a",
+        referenceGridKey="grid-a",
         observations=[
-            ObservationPoint(scanId="s1", scanDate="2026-01-01", daysFromFirst=0, tumorAreaPx=1500),
-            ObservationPoint(scanId="s2", scanDate="2026-02-01", daysFromFirst=31, tumorAreaPx=1520),
-            ObservationPoint(scanId="s3", scanDate="2026-03-01", daysFromFirst=62, tumorAreaPx=1550),
+            ObservationPoint(scanId="s1", studyKey="study-1", scanDate="2026-01-01", daysFromFirst=0, tumorAreaPx=1500),
+            ObservationPoint(scanId="s2", studyKey="study-2", scanDate="2026-02-01", daysFromFirst=31, tumorAreaPx=1520),
+            ObservationPoint(scanId="s3", studyKey="study-3", scanDate="2026-03-01", daysFromFirst=59, tumorAreaPx=1550),
         ],
     )
 

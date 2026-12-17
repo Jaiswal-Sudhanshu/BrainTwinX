@@ -19,6 +19,8 @@ public class GrowthPredictionMapper {
                 prediction.getPublicId(),
                 prediction.getPatient().getPatientCode(),
                 prediction.getTriggeringScan() != null ? prediction.getTriggeringScan().getPublicId() : null,
+                prediction.getLesionKey(),
+                prediction.getReferenceGridKey(),
                 prediction.getStatus(),
                 prediction.getObservationCount(),
                 prediction.getSpanDays(),

@@ -128,7 +128,8 @@ public class ReportService {
         Optional<SegmentationResult> segOpt = segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(scan)
                 .filter(segmentation -> !segmentation.isSynthetic());
         Optional<GrowthPrediction> growthOpt = growthPredictionRepository.findFirstByPatientOrderByCreatedAtDesc(patient)
-                .filter(GrowthPrediction::isEligibleForClinicalReporting);
+                .filter(GrowthPrediction::isEligibleForClinicalReporting)
+                .filter(growth -> growth.describesScan(scan));
 
         // Without classification evidence, render the available structured findings only.
         ExplanationResponse expResponse = predOpt.isEmpty()
@@ -152,7 +153,7 @@ public class ReportService {
                 scan.getScanType(),
                 scan.getImageWidth(),
                 scan.getImageHeight(),
-                "Automated neuro-oncology AI decision-support evaluation, volumetric segmentation, and growth trend analysis.",
+                "Automated neuro-oncology decision support, 2D segmentation, and lesion-specific image-area trend analysis.",
                 predOpt.map(Prediction::getPredictedClass).orElse(null),
                 predOpt.map(Prediction::getConfidence).orElse(null),
                 null, // class probabilities summary

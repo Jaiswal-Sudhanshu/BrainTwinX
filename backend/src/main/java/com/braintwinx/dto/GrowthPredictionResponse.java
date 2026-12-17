@@ -20,6 +20,8 @@ public record GrowthPredictionResponse(
         String publicId,
         String patientCode,
         String triggeringScanPublicId,
+        String lesionKey,
+        String referenceGridKey,
         GrowthAnalysisStatus status,
         int observationCount,
         Integer spanDays,

@@ -313,6 +313,36 @@ The AI service interactive documentation is available at `http://localhost:8000/
 
 ## 🤖 AI Pipeline & Inference
 
+### Longitudinal observation registration
+
+An authorized doctor or administrator registers an exact segmentation with
+`POST /api/v1/patients/{patientCode}/lesions/{lesionKey}/observations`.
+
+```json
+{
+  "segmentationPublicId": "<segmentation public ID>",
+  "studyKey": "study-2026-06-01",
+  "referenceGridKey": "registered-grid-a",
+  "rowSpacingMm": 0.8,
+  "columnSpacingMm": 0.8,
+  "sameLesionOnRegisteredPlane": true
+}
+```
+
+Use the same patient-scoped lesion key for the same lesion throughout follow-up.
+Use a stable source study key for all images from one exam. The reviewer must verify
+that the mask isolates that lesion, the image plane is registered to the named
+reference grid, and the spacing describes the **224 × 224 measurement grid**.
+Use a different grid key for a different registered plane or comparison protocol.
+BrainTwinX does not infer lesion correspondence or register the images itself.
+
+Run `POST /api/v1/patients/{patientCode}/growth-analysis?lesionKey=lesion-a&referenceGridKey=registered-grid-a`.
+The analysis needs at least three reviewed masks on distinct scan dates and studies
+spanning at least 30 days. It rejects incompatible sequence, spacing, segmentation
+model, or preprocessing versions within the selected series. Unregistered uploads
+and unscoped requests cannot contribute to a forecast. The forecast remains a
+model-based estimate of **2D mask area in registered image pixels**.
+
 ### 1. Preprocessing Pipeline (`v1.0.0`)
 - **Input**: Raw 2-D MRI images in PNG or JPEG format.
 - **Transformations**:

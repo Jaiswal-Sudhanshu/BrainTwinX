@@ -3,7 +3,12 @@ package com.braintwinx;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.braintwinx.entity.LongitudinalObservation;
+import com.braintwinx.repository.LongitudinalObservationRepository;
+import com.braintwinx.repository.PatientRepository;
+import java.time.LocalDate;
 import java.util.List;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessException;
@@ -37,10 +42,17 @@ import org.springframework.dao.DataIntegrityViolationException;
 @DisplayName("V1 baseline schema")
 class SchemaMigrationIT extends AbstractIntegrationTest {
 
+    @Autowired
+    private LongitudinalObservationRepository longitudinalObservations;
+
+    @Autowired
+    private PatientRepository patients;
+
     private static final List<String> EXPECTED_TABLES = List.of(
             "analysis_jobs",
             "audit_logs",
             "growth_predictions",
+            "longitudinal_observations",
             "model_versions",
             "patients",
             "predictions",
@@ -73,6 +85,30 @@ class SchemaMigrationIT extends AbstractIntegrationTest {
                 """, String.class);
 
         assertThat(actual).containsExactlyElementsOf(EXPECTED_TABLES);
+    }
+
+    @Test
+    void longitudinalSeriesRequiresDistinctStudiesAndDatesForTheSameLesion() {
+        long patient = insertPatientWithUser();
+        long first = insertScan(patient, "2026-01-01");
+        long sameDay = insertScan(patient, "2026-01-01");
+        long otherDay = insertScan(patient, "2026-02-01");
+        insertObservation(patient, first, "lesion-a", "study-a");
+
+        assertThatThrownBy(() -> insertObservation(patient, sameDay, "lesion-a", "study-b"))
+                .isInstanceOf(DataIntegrityViolationException.class).hasMessageContaining("uq_long_obs_date");
+        assertThatThrownBy(() -> insertObservation(patient, otherDay, "lesion-a", "study-a"))
+                .isInstanceOf(DataIntegrityViolationException.class).hasMessageContaining("uq_long_obs_study");
+        insertObservation(patient, otherDay, "lesion-b", "study-a");
+
+        var owner = patients.findById(patient).orElseThrow();
+        assertThat(longitudinalObservations
+                .findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(owner, "lesion-a", "grid-a"))
+                .extracting(LongitudinalObservation::getScanDate)
+                .containsExactly(LocalDate.of(2026, 1, 1));
+        assertThat(longitudinalObservations
+                .findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(owner, "lesion-a", "grid-b"))
+                .isEmpty();
     }
 
     @Test
@@ -307,21 +343,40 @@ class SchemaMigrationIT extends AbstractIntegrationTest {
 
     /** @return the id of a freshly created scan belonging to a new patient */
     private long insertScan() {
-        long patientId = insertPatientWithUser();
+        return insertScan(insertPatientWithUser(), "2026-01-01");
+    }
+
+    private long insertScan(long patientId, String scanDate) {
         String key = "scans/fixture-" + java.util.UUID.randomUUID() + ".png";
         jdbcTemplate.update("""
                 INSERT INTO scans
                     (public_id, patient_id, scan_date, scan_type, storage_key,
                      detected_mime_type, file_size_bytes, content_sha256, status,
                      uploaded_by_user_id, created_at, updated_at, lock_version)
-                VALUES (UUID(), ?, '2026-01-01', 'MRI_T1', ?, 'image/png', 4096, ?,
+                VALUES (UUID(), ?, ?, 'MRI_T1', ?, 'image/png', 4096, ?,
                         'UPLOADED', 1, NOW(6), NOW(6), 0)
-                """, patientId, key,
+                """, patientId, scanDate, key,
                 java.util.UUID.randomUUID().toString().replace("-", "") + "a".repeat(32));
         Long id = jdbcTemplate.queryForObject(
                 "SELECT id FROM scans WHERE storage_key = ?", Long.class, key);
         assertThat(id).isNotNull();
         return id;
+    }
+
+    private void insertObservation(long patient, long scan, String lesion, String study) {
+        long model = insertModelVersionIfAbsent();
+        jdbcTemplate.update("""
+                INSERT INTO segmentation_results (public_id, scan_id, tumor_detected, mask_storage_key, tumor_area_px,
+                    mask_width, mask_height, model_version_id, preprocessing_version, inference_timestamp, created_at)
+                VALUES (UUID(), ?, TRUE, 'masks/test.png', 1000, 224, 224, ?, '1.0', NOW(6), NOW(6))
+                """, scan, model);
+        jdbcTemplate.update("""
+                INSERT INTO longitudinal_observations (patient_id, scan_id, segmentation_result_id, reviewed_by_user_id,
+                    reviewed_at, lesion_key, reference_grid_key, study_key, scan_date, row_spacing_mm, column_spacing_mm)
+                SELECT ?, scans.id, MAX(segmentation_results.id), 1, NOW(6), ?, 'grid-a', ?, scans.scan_date, 1, 1
+                FROM scans JOIN segmentation_results ON segmentation_results.scan_id = scans.id
+                WHERE scans.id = ? GROUP BY scans.id, scans.scan_date
+                """, patient, lesion, study, scan);
     }
 
     /** @return the id of a freshly created active patient */

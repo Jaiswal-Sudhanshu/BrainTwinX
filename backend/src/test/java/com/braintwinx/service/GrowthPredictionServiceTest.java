@@ -9,9 +9,12 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.braintwinx.audit.AuditService;
+import com.braintwinx.client.AiLongitudinalForecastRequest;
 import com.braintwinx.client.AiLongitudinalForecastResponse;
 import com.braintwinx.client.AiServiceClient;
 import com.braintwinx.dto.GrowthPredictionResponse;
+import com.braintwinx.dto.LongitudinalObservationRequest;
+import com.braintwinx.entity.LongitudinalObservation;
 import com.braintwinx.entity.GrowthAnalysisStatus;
 import com.braintwinx.entity.GrowthPrediction;
 import com.braintwinx.entity.ModelStatus;
@@ -32,12 +35,13 @@ import com.braintwinx.mapper.GrowthPredictionMapper;
 import com.braintwinx.repository.GrowthPredictionRepository;
 import com.braintwinx.repository.ModelVersionRepository;
 import com.braintwinx.repository.PatientRepository;
-import com.braintwinx.repository.ScanRepository;
+import com.braintwinx.repository.LongitudinalObservationRepository;
 import com.braintwinx.repository.SegmentationResultRepository;
 import com.braintwinx.repository.UserRepository;
 import com.braintwinx.security.JwtService;
 import jakarta.servlet.http.HttpServletRequest;
 import java.lang.reflect.Field;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
@@ -47,6 +51,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import tools.jackson.databind.ObjectMapper;
@@ -55,6 +60,9 @@ import tools.jackson.databind.ObjectMapper;
 @DisplayName("GrowthPredictionService")
 class GrowthPredictionServiceTest {
 
+    private static final String LESION = "lesion-a";
+    private static final String GRID = "grid-a";
+
     @Mock
     private GrowthPredictionRepository growthPredictionRepository;
 
@@ -62,7 +70,7 @@ class GrowthPredictionServiceTest {
     private PatientRepository patientRepository;
 
     @Mock
-    private ScanRepository scanRepository;
+    private LongitudinalObservationRepository observationRepository;
 
     @Mock
     private SegmentationResultRepository segmentationResultRepository;
@@ -102,7 +110,7 @@ class GrowthPredictionServiceTest {
         growthPredictionService = new GrowthPredictionService(
                 growthPredictionRepository,
                 patientRepository,
-                scanRepository,
+                observationRepository,
                 segmentationResultRepository,
                 modelVersionRepository,
                 userRepository,
@@ -138,10 +146,17 @@ class GrowthPredictionServiceTest {
     private SegmentationResult createSegmentation(long id, Scan scan, long areaPx) throws Exception {
         SegmentationResult seg = SegmentationResult.detected(
                 scan, null, "masks/m" + id, areaPx, 224, 224,
-                null, "1.0.0", Instant.now(), false
+                new ModelVersion("Segmenter", ModelType.SEGMENTER, "1.0.0", "PyTorch", "1.0.0"),
+                "1.0.0", Instant.now(), false
         );
         setField(seg, "id", id);
+        setField(seg.getModelVersion(), "id", 900L);
         return seg;
+    }
+
+    private LongitudinalObservation observation(SegmentationResult segmentation) {
+        return new LongitudinalObservation(segmentation, doctorA, LESION, GRID,
+                segmentation.getScan().getPublicId(), BigDecimal.ONE, BigDecimal.ONE);
     }
 
     @Nested
@@ -155,7 +170,7 @@ class GrowthPredictionServiceTest {
             when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
 
             assertThatThrownBy(() -> growthPredictionService.analyzeGrowth(
-                    patientA.getPatientCode(), principalB, httpRequest))
+                    patientA.getPatientCode(), LESION, GRID, principalB, httpRequest))
                     .isInstanceOf(ResourceNotFoundException.class)
                     .hasMessageContaining(patientA.getPatientCode());
 
@@ -169,7 +184,7 @@ class GrowthPredictionServiceTest {
             when(userRepository.findByPublicId(researcher.getPublicId())).thenReturn(Optional.of(researcher));
 
             assertThatThrownBy(() -> growthPredictionService.analyzeGrowth(
-                    patientA.getPatientCode(), principalResearcher, httpRequest))
+                    patientA.getPatientCode(), LESION, GRID, principalResearcher, httpRequest))
                     .isInstanceOf(ApiException.class)
                     .satisfies(e -> assertThat(((ApiException) e).getErrorCode()).isEqualTo(ApiErrorCode.FORBIDDEN));
 
@@ -183,26 +198,51 @@ class GrowthPredictionServiceTest {
     class PreconditionTests {
 
         @Test
-        void syntheticSegmentationsDoNotCountTowardForecastHistory() throws Exception {
-            Scan first = createScan(101L, LocalDate.of(2026, 1, 1));
-            Scan second = createScan(102L, LocalDate.of(2026, 4, 1));
-            SegmentationResult synthetic = SegmentationResult.detected(
-                    second, null, "masks/stub.png", 2000L, 224, 224, null, "1.0.0", Instant.now(), true);
+        void differentRegisteredPixelSpacingBlocksForecast() throws Exception {
+            var first = createSegmentation(201L, createScan(101L, LocalDate.of(2026, 1, 1)), 1000L);
+            var second = createSegmentation(202L, createScan(102L, LocalDate.of(2026, 2, 1)), 1050L);
+            var third = createSegmentation(203L, createScan(103L, LocalDate.of(2026, 3, 1)), 1100L);
+            var incompatible = new LongitudinalObservation(
+                    third, doctorA, LESION, GRID, "study-c", new BigDecimal("0.5"), BigDecimal.ONE);
             when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
             when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
-            when(scanRepository.findByPatientOrderByScanDateAsc(patientA)).thenReturn(List.of(first, second));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(first))
-                    .thenReturn(Optional.of(createSegmentation(201L, first, 1000L)));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(second))
-                    .thenReturn(Optional.of(synthetic));
+            when(observationRepository.findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(patientA, LESION, GRID))
+                    .thenReturn(List.of(observation(first), observation(second), incompatible));
+
+            assertThatThrownBy(() -> growthPredictionService.analyzeGrowth(
+                    patientA.getPatientCode(), LESION, GRID, principalA, httpRequest))
+                    .isInstanceOf(ApiException.class).hasMessageContaining("incompatible");
+            verify(aiServiceClient, never()).ensureReady();
+            verify(aiServiceClient, never()).forecastGrowth(any());
+        }
+
+        @Test
+        void syntheticSegmentationsCannotBeRegistered() throws Exception {
+            Scan scan = createScan(101L, LocalDate.of(2026, 1, 1));
+            SegmentationResult synthetic = SegmentationResult.detected(
+                    scan, null, "masks/stub.png", 2000L, 224, 224, null, "1.0.0", Instant.now(), true);
+            when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
+            when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
+            when(segmentationResultRepository.findByPublicId(synthetic.getPublicId())).thenReturn(Optional.of(synthetic));
+
+            var request = new LongitudinalObservationRequest(
+                    synthetic.getPublicId(), "study-a", GRID, BigDecimal.ONE, BigDecimal.ONE, true);
+            assertThatThrownBy(() -> growthPredictionService.registerObservation(
+                    patientA.getPatientCode(), LESION, request, principalA)).isInstanceOf(ApiException.class);
+            verify(observationRepository, never()).saveAndFlush(any());
+        }
+
+        @Test
+        void anUnscopedRequestCannotUseUnreviewedPatientHistory() {
+            when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
+            when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
             when(growthPredictionRepository.save(any(GrowthPrediction.class))).thenAnswer(i -> i.getArgument(0));
 
-            GrowthPredictionResponse response = growthPredictionService.analyzeGrowth(
-                    patientA.getPatientCode(), principalA, httpRequest);
-
+            var response = growthPredictionService.analyzeGrowth(
+                    patientA.getPatientCode(), null, null, principalA, httpRequest);
             assertThat(response.status()).isEqualTo(GrowthAnalysisStatus.INSUFFICIENT_HISTORY);
-            assertThat(response.observationCount()).isEqualTo(1);
-            verify(aiServiceClient, never()).forecastGrowth(any());
+            assertThat(response.observationCount()).isZero();
+            verify(aiServiceClient, never()).ensureReady();
         }
 
         @Test
@@ -210,11 +250,12 @@ class GrowthPredictionServiceTest {
         void zeroObservationsYieldsInsufficientHistory() {
             when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
             when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
-            when(scanRepository.findByPatientOrderByScanDateAsc(patientA)).thenReturn(List.of());
+            when(observationRepository.findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(patientA, LESION, GRID))
+                    .thenReturn(List.of());
             when(growthPredictionRepository.save(any(GrowthPrediction.class))).thenAnswer(i -> i.getArgument(0));
 
             GrowthPredictionResponse res = growthPredictionService.analyzeGrowth(
-                    patientA.getPatientCode(), principalA, httpRequest
+                    patientA.getPatientCode(), LESION, GRID, principalA, httpRequest
             );
 
             assertThat(res.status()).isEqualTo(GrowthAnalysisStatus.INSUFFICIENT_HISTORY);
@@ -235,12 +276,12 @@ class GrowthPredictionServiceTest {
 
             when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
             when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
-            when(scanRepository.findByPatientOrderByScanDateAsc(patientA)).thenReturn(List.of(s1));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s1)).thenReturn(Optional.of(seg1));
+            when(observationRepository.findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(patientA, LESION, GRID))
+                    .thenReturn(List.of(observation(seg1)));
             when(growthPredictionRepository.save(any(GrowthPrediction.class))).thenAnswer(i -> i.getArgument(0));
 
             GrowthPredictionResponse res = growthPredictionService.analyzeGrowth(
-                    patientA.getPatientCode(), principalA, httpRequest
+                    patientA.getPatientCode(), LESION, GRID, principalA, httpRequest
             );
 
             assertThat(res.status()).isEqualTo(GrowthAnalysisStatus.INSUFFICIENT_HISTORY);
@@ -261,13 +302,12 @@ class GrowthPredictionServiceTest {
 
             when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
             when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
-            when(scanRepository.findByPatientOrderByScanDateAsc(patientA)).thenReturn(List.of(s1, s2));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s1)).thenReturn(Optional.of(seg1));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s2)).thenReturn(Optional.of(seg2));
+            when(observationRepository.findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(patientA, LESION, GRID))
+                    .thenReturn(List.of(observation(seg1), observation(seg2)));
             when(growthPredictionRepository.save(any(GrowthPrediction.class))).thenAnswer(i -> i.getArgument(0));
 
             GrowthPredictionResponse res = growthPredictionService.analyzeGrowth(
-                    patientA.getPatientCode(), principalA, httpRequest
+                    patientA.getPatientCode(), LESION, GRID, principalA, httpRequest
             );
 
             assertThat(res.status()).isEqualTo(GrowthAnalysisStatus.INSUFFICIENT_HISTORY);
@@ -291,14 +331,12 @@ class GrowthPredictionServiceTest {
 
             when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
             when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
-            when(scanRepository.findByPatientOrderByScanDateAsc(patientA)).thenReturn(List.of(s1, s2, s3));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s1)).thenReturn(Optional.of(seg1));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s2)).thenReturn(Optional.of(seg2));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s3)).thenReturn(Optional.of(seg3));
+            when(observationRepository.findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(patientA, LESION, GRID))
+                    .thenReturn(List.of(observation(seg1), observation(seg2), observation(seg3)));
             when(growthPredictionRepository.save(any(GrowthPrediction.class))).thenAnswer(i -> i.getArgument(0));
 
             GrowthPredictionResponse res = growthPredictionService.analyzeGrowth(
-                    patientA.getPatientCode(), principalA, httpRequest
+                    patientA.getPatientCode(), LESION, GRID, principalA, httpRequest
             );
 
             assertThat(res.status()).isEqualTo(GrowthAnalysisStatus.INSUFFICIENT_HISTORY);
@@ -326,17 +364,15 @@ class GrowthPredictionServiceTest {
 
             when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
             when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
-            when(scanRepository.findByPatientOrderByScanDateAsc(patientA)).thenReturn(List.of(s1, s2, s3));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s1)).thenReturn(Optional.of(seg1));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s2)).thenReturn(Optional.of(seg2));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s3)).thenReturn(Optional.of(seg3));
+            when(observationRepository.findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(patientA, LESION, GRID))
+                    .thenReturn(List.of(observation(seg1), observation(seg2), observation(seg3)));
 
             when(aiServiceClient.forecastGrowth(any())).thenThrow(
                     new ApiException(ApiErrorCode.AI_SERVICE_UNAVAILABLE, "LSTM model weights not loaded")
             );
 
             assertThatThrownBy(() -> growthPredictionService.analyzeGrowth(
-                    patientA.getPatientCode(), principalA, httpRequest))
+                    patientA.getPatientCode(), LESION, GRID, principalA, httpRequest))
                     .isInstanceOf(ApiException.class)
                     .satisfies(e -> assertThat(((ApiException) e).getErrorCode()).isEqualTo(ApiErrorCode.AI_SERVICE_UNAVAILABLE));
 
@@ -355,10 +391,8 @@ class GrowthPredictionServiceTest {
 
             when(userRepository.findByPublicId(doctorA.getPublicId())).thenReturn(Optional.of(doctorA));
             when(patientRepository.findByPatientCode(patientA.getPatientCode())).thenReturn(Optional.of(patientA));
-            when(scanRepository.findByPatientOrderByScanDateAsc(patientA)).thenReturn(List.of(s1, s2, s3));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s1)).thenReturn(Optional.of(seg1));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s2)).thenReturn(Optional.of(seg2));
-            when(segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(s3)).thenReturn(Optional.of(seg3));
+            when(observationRepository.findByPatientAndLesionKeyAndReferenceGridKeyOrderByScanDateAsc(patientA, LESION, GRID))
+                    .thenReturn(List.of(observation(seg1), observation(seg2), observation(seg3)));
 
             ModelVersion mv = new ModelVersion("BrainTumorLSTM", ModelType.FORECASTER, "1.0.0", "PyTorch", "1.0.0");
             when(modelVersionRepository.findByModelNameAndModelVersion("BrainTumorLSTM", "1.0.0")).thenReturn(Optional.of(mv));
@@ -377,7 +411,7 @@ class GrowthPredictionServiceTest {
             when(growthPredictionRepository.save(any(GrowthPrediction.class))).thenAnswer(i -> i.getArgument(0));
 
             GrowthPredictionResponse res = growthPredictionService.analyzeGrowth(
-                    patientA.getPatientCode(), principalA, httpRequest
+                    patientA.getPatientCode(), LESION, GRID, principalA, httpRequest
             );
 
             assertThat(res.status()).isEqualTo(GrowthAnalysisStatus.COMPLETED);
@@ -389,6 +423,13 @@ class GrowthPredictionServiceTest {
             assertThat(res.disclaimer()).contains("MODEL-BASED TREND ESTIMATE");
             assertThat(res.isSynthetic()).isFalse();
             assertThat(res.forecastJson()).contains("1150");
+            assertThat(res.lesionKey()).isEqualTo(LESION);
+            assertThat(res.referenceGridKey()).isEqualTo(GRID);
+            var forecastRequest = ArgumentCaptor.forClass(AiLongitudinalForecastRequest.class);
+            verify(aiServiceClient).forecastGrowth(forecastRequest.capture());
+            assertThat(forecastRequest.getValue().observations())
+                    .extracting(AiLongitudinalForecastRequest.ObservationPointDto::scanId)
+                    .containsExactly(s1.getPublicId(), s2.getPublicId(), s3.getPublicId());
         }
     }
 

@@ -116,7 +116,8 @@ public class ExplanationService {
                 predictionRepository.findFirstByScanOrderByCreatedAtDesc(scan).filter(p -> !p.isSynthetic()),
                 segmentationResultRepository.findFirstByScanOrderByCreatedAtDesc(scan).filter(s -> !s.isSynthetic()),
                 growthPredictionRepository.findFirstByPatientOrderByCreatedAtDesc(patient)
-                        .filter(GrowthPrediction::isEligibleForClinicalReporting),
+                        .filter(GrowthPrediction::isEligibleForClinicalReporting)
+                        .filter(growth -> growth.describesScan(scan)),
                 httpRequest
         );
     }
